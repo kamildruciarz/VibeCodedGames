@@ -8,6 +8,8 @@ import tkinter as tk
 import wave
 from pathlib import Path
 
+import yaml
+
 
 WIDTH, HEIGHT = 900, 540
 FLOOR_Y = 440
@@ -21,9 +23,21 @@ FOX_SPEED = 0.9
 class PrinceGabi:
 	def __init__(self, root):
 		self.root = root
-		self.audio_player = shutil.which("afplay")
-		if self.audio_player is None:
-			raise RuntimeError("The macOS audio player 'afplay' is required.")
+		config_path = Path(__file__).with_name("config.yaml")
+		config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+		if not isinstance(config, dict) or config.get("platform") not in ("windows", "mac"):
+			raise ValueError("Set 'platform' in config.yaml to 'windows' or 'mac'.")
+		self.winsound = None
+		if config["platform"] == "windows":
+			try:
+				import winsound
+			except ImportError as exc:
+				raise RuntimeError("Windows audio requires winsound. Check config.yaml.") from exc
+			self.winsound = winsound
+		else:
+			self.audio_player = shutil.which("afplay")
+			if self.audio_player is None:
+				raise RuntimeError("Mac audio requires 'afplay'. Check config.yaml.")
 		self.sound_directory = tempfile.TemporaryDirectory(prefix="prince-gabi-")
 		self.sound_paths = {}
 		self.sound_processes = []
@@ -113,6 +127,11 @@ class PrinceGabi:
 			audio_file.writeframes(frames)
 
 	def play_sound(self, sound):
+		if self.winsound is not None:
+			self.winsound.PlaySound(
+				self.sound_paths[sound], self.winsound.SND_FILENAME | self.winsound.SND_ASYNC
+			)
+			return
 		self.sound_processes = [
 			process for process in self.sound_processes if process.poll() is None
 		]
@@ -122,6 +141,8 @@ class PrinceGabi:
 		self.sound_processes.append(process)
 
 	def close(self):
+		if self.winsound is not None:
+			self.winsound.PlaySound(None, 0)
 		for process in self.sound_processes:
 			process.wait()
 		self.sound_directory.cleanup()
