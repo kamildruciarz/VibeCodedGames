@@ -1,2 +1,8 @@
 # Set to windows or mac, then restart the game.
-platform: windows
+platform: mac
+
+# Choose fox_rabbit or cat_dog, then restart the game.
+mode: cat_dog
+
+# Enable or disable the fox/dog enemy; changes apply while the game is running.
+enemy: True
