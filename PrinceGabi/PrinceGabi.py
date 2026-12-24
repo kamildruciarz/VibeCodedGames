@@ -5,6 +5,7 @@ import struct
 import subprocess
 import tempfile
 import tkinter as tk
+import time
 import wave
 from pathlib import Path
 
@@ -17,7 +18,9 @@ CHUNK = 600
 PLAYER_W, PLAYER_H, CRAWL_H = 30, 48, 24
 GRAVITY = 0.65
 FOX_W, FOX_H = 48, 30
-FOX_SPEED = 0.9
+TICK_MS = 16
+CARROT_BOOST_SECONDS = 15
+CARROT_BOOST_MULTIPLIER = 1.2
 
 
 class PrinceGabi:
@@ -52,6 +55,7 @@ class PrinceGabi:
 		self.canvas.pack()
 		self.random = random.Random()
 		self.keys = set()
+		self.difficulty = 5
 		root.bind("<KeyPress>", self.key_down)
 		root.bind("<KeyRelease>", self.key_up)
 		root.protocol("WM_DELETE_WINDOW", self.close)
@@ -64,16 +68,27 @@ class PrinceGabi:
 		self.grounded = True
 		self.camera = 0.0
 		self.distance = 0
+		self.chunk_solids = {}
 		self.fox_x = None
-		self.fox_spawn_timer = self.random.randint(600, 1000)
+		self.fox_spawn_timer = self.next_fox_spawn_delay()
 		self.fox_shush_timer = 0
 		self.rabbit_step_cooldown = 0
+		self.collected_carrots = set()
+		self.carrot_boost_until = 0.0
 		self.keys.clear()
 
 	def key_down(self, event):
 		key = event.keysym.lower()
 		self.keys.add(key)
+		previous_difficulty = self.difficulty
+		if key in ("plus", "kp_add"):
+			self.difficulty = min(10, self.difficulty + 1)
+		elif key in ("minus", "kp_subtract"):
+			self.difficulty = max(1, self.difficulty - 1)
+		if self.difficulty != previous_difficulty and self.fox_x is None:
+			self.fox_spawn_timer = self.next_fox_spawn_delay()
 		if key == "r":
+			self.difficulty = 5
 			self.reset()
 		if key in ("up", "space") and self.grounded:
 			self.vy = -11.5
@@ -140,6 +155,13 @@ class PrinceGabi:
 		)
 		self.sound_processes.append(process)
 
+	def next_fox_spawn_delay(self):
+		factor = 1 - (self.difficulty - 5) * 0.08
+		return self.random.randint(int(600 * factor), int(1000 * factor))
+
+	def fox_speed(self):
+		return 1.2 + (self.difficulty - 1) * 0.22
+
 	def close(self):
 		if self.winsound is not None:
 			self.winsound.PlaySound(None, 0)
@@ -154,9 +176,16 @@ class PrinceGabi:
 		first = max(0, int(left // CHUNK) - 1)
 		last = max(0, int(right // CHUNK) + 1)
 		for chunk in range(first, last + 1):
+			if chunk in self.chunk_solids:
+				result.extend(self.chunk_solids[chunk])
+				continue
+
 			rng = random.Random(chunk * 9176 + 23)
 			base = chunk * CHUNK
+			chunk_solids = []
 			step_count = rng.choices((1, 2, 3), weights=(2, 6, 2))[0]
+			if self.difficulty < 5 and rng.random() > self.difficulty / 5:
+				step_count = 1
 			step_x = base + rng.randint(100, 108)
 			for _ in range(step_count):
 				step_width = rng.randint(28, 36)
@@ -164,23 +193,48 @@ class PrinceGabi:
 				if rng.random() < 0.18:
 					# The tallest blocks stay below the player's roughly 96px jump.
 					step_height = rng.randint(52, 70)
-				result.append((step_x, FLOOR_Y - step_height, step_width,
-							   step_height, "step"))
+				chunk_solids.append((step_x, FLOOR_Y - step_height, step_width,
+									 step_height, "step"))
 				step_x += step_width + rng.randint(8, 14)
 
-			if rng.random() < 0.75:
+			if self.difficulty > 5 and rng.random() < (self.difficulty - 5) / 5:
+				step_x = base + 455
+				for _ in range(rng.randint(1, 2)):
+					step_width = rng.randint(28, 36)
+					step_height = rng.randint(18, 34)
+					chunk_solids.append((step_x, FLOOR_Y - step_height, step_width,
+										 step_height, "step"))
+					step_x += step_width + rng.randint(8, 14)
+
+			roof_chance = 0.75 * self.difficulty / 5
+			if rng.random() < roof_chance:
 				roof_x = base + rng.randint(280, 300)
 				roof_width = rng.randint(70, 90)
 				roof_height = rng.randint(30, 42)
 				roof_y = FLOOR_Y - CRAWL_H - roof_height
-				result.append((roof_x, roof_y, roof_width, roof_height, "roof"))
+				chunk_solids.append((roof_x, roof_y, roof_width, roof_height, "roof"))
+			self.chunk_solids[chunk] = chunk_solids
+			result.extend(chunk_solids)
 		return result
+
+	def carrots(self, left, right):
+		"""Return uncollected hanging carrots in a world-space range."""
+		first = max(0, int(left // CHUNK) - 1)
+		last = max(0, int(right // CHUNK) + 1)
+		return [
+			(chunk, chunk * CHUNK + 400, FLOOR_Y - 124)
+			for chunk in range(first, last + 1)
+			if chunk not in self.collected_carrots
+		]
 
 	def player_height(self):
 		return CRAWL_H if "down" in self.keys and self.grounded else PLAYER_H
 
 	def tick(self):
+		now = time.monotonic()
 		speed = 3.2
+		if now < self.carrot_boost_until:
+			speed *= CARROT_BOOST_MULTIPLIER
 		direction = int("right" in self.keys) - int("left" in self.keys)
 		height = self.player_height()
 		old_x = self.x
@@ -232,13 +286,13 @@ class PrinceGabi:
 				self.fox_shush_timer = 0
 				self.play_sound("shush")
 		else:
-			self.fox_x -= FOX_SPEED
+			self.fox_x -= self.fox_speed()
 			self.fox_shush_timer = (self.fox_shush_timer + 1) % 50
 			if self.fox_shush_timer == 0:
 				self.play_sound("shush")
 			if self.fox_x + FOX_W < self.x - FOX_W:
 				self.fox_x = None
-				self.fox_spawn_timer = self.random.randint(600, 1000)
+				self.fox_spawn_timer = self.next_fox_spawn_delay()
 
 		hit_fox = (
 			self.fox_x is not None
@@ -247,10 +301,22 @@ class PrinceGabi:
 			and self.y < FLOOR_Y
 			and self.y + height > FLOOR_Y - FOX_H
 		)
+		for chunk, carrot_x, carrot_y in self.carrots(
+			self.x - 20, self.x + PLAYER_W + 20
+		):
+			if (
+				self.x < carrot_x + 22
+				and self.x + PLAYER_W > carrot_x
+				and self.y < carrot_y + 44
+				and self.y + height > carrot_y
+			):
+				self.collected_carrots.add(chunk)
+				self.carrot_boost_until = now + CARROT_BOOST_SECONDS
+
 		if hit_fox:
 			self.reset()
 			self.draw()
-			self.root.after(16, self.tick)
+			self.root.after(TICK_MS, self.tick)
 			return
 
 		if self.rabbit_step_cooldown > 0:
@@ -262,7 +328,7 @@ class PrinceGabi:
 		self.distance = max(self.distance, int(self.x))
 		self.camera = max(0.0, self.x - 300)
 		self.draw()
-		self.root.after(16, self.tick)
+		self.root.after(TICK_MS, self.tick)
 
 	def draw(self):
 		c = self.canvas
@@ -282,6 +348,21 @@ class PrinceGabi:
 				c.create_rectangle(sx, by + bh, sx + bw, by + bh + 5,
 								   fill="#e2bd78", outline="")
 
+		for _, carrot_x, carrot_y in self.carrots(
+			self.camera, self.camera + WIDTH
+		):
+			sx = carrot_x - self.camera
+			c.create_line(sx + 11, carrot_y - 42, sx + 11, carrot_y + 2,
+						  fill="#568b46", width=3)
+			c.create_oval(sx + 1, carrot_y - 8, sx + 11, carrot_y + 1,
+						  fill="#58a64d", outline="")
+			c.create_oval(sx + 11, carrot_y - 8, sx + 21, carrot_y + 1,
+						  fill="#58a64d", outline="")
+			c.create_polygon(sx + 5, carrot_y, sx + 17, carrot_y,
+							 sx + 14, carrot_y + 27, sx + 11, carrot_y + 36,
+							 sx + 8, carrot_y + 27,
+							 fill="#f28c28", outline="#be5d1b")
+
 		self.draw_fox()
 
 		# Impassable wall at the left edge of the world.
@@ -290,9 +371,18 @@ class PrinceGabi:
 						   fill="#68727a", outline="#465159", width=3)
 		c.create_text(18, 18, anchor="nw", fill="#24343d",
 					  font=("Arial", 13, "bold"),
-					  text="← → move    ↑ / Space jump    ↓ crawl    R restart")
+					  text="← → move    ↑ / Space jump    ↓ crawl    R restart    +/- difficulty")
+		c.create_text(18, 40, anchor="nw", fill="#24343d",
+					  font=("Arial", 11),
+					  text="Jump for carrots: +20% rabbit speed for 15s")
 		c.create_text(WIDTH - 18, 18, anchor="ne", fill="#24343d",
-					  font=("Arial", 13, "bold"), text=f"Distance: {self.distance}")
+					  font=("Arial", 13, "bold"),
+					  text=f"Distance: {self.distance}   Difficulty: {self.difficulty}/10")
+		boost_remaining = self.carrot_boost_until - time.monotonic()
+		if boost_remaining > 0:
+			c.create_text(WIDTH - 18, 40, anchor="ne", fill="#a34f16",
+						  font=("Arial", 11, "bold"),
+						  text=f"Carrot boost: {boost_remaining:.1f}s")
 
 		h = self.player_height()
 		py = self.y + (PLAYER_H - h if h < PLAYER_H else 0)
